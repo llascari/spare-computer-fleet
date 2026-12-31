@@ -40,10 +40,22 @@ fleet setup lab-a
 
 `setup` copies [`worker-setup.sh`](../worker-setup.sh) there, shows what it would change, changes nothing, and prints a command with `sudo`. **You** read the script and run that command. It does four things:
 
-1. installs git, rsync, compilers, Python's venv and Xvfb (a display without a screen, for tests that open windows);
+1. installs git, rsync, compilers and Python's venv, and the packages that you ask for (below);
 2. lets your services run when you are not logged in (`loginctl enable-linger`);
 3. stops the computer from sleeping, also with the lid closed;
-4. with `--bench` only: gives you access to serial ports and USB instruments.
+4. with `--bench` only, for a computer with something connected: gives you access to serial ports and USB.
+
+Programs that only some jobs need come in sets: `fleet setup lab-a --set windows`. The script has two, as examples from our lab. Change them at its top, or name single packages: `fleet setup lab-a ngspice octave`.
+
+| For | Packages (Debian, Ubuntu) | |
+|---|---|---|
+| Tests that open windows, on a display that nobody sees | `python3-tk xvfb` | `--set windows` |
+| Programming and debugging microcontroller boards, such as STM32, over USB | `openocd stlink-tools` | `--set boards` |
+| Circuit simulation and calculations | `ngspice octave` | by name |
+| Simulating digital logic | `iverilog verilator` | by name |
+| Software-defined radio | `gnuradio` | by name |
+
+Programs that need another source or a licence are not for this script: let the project that uses them install them.
 
 `sudo bash worker-setup.sh --undo` takes back the settings of steps 2 and 3. Installed packages and group memberships stay.
 

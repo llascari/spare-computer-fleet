@@ -21,7 +21,7 @@ checkout. Changes that are not committed are not part of it; it says so.
 
 - **Limits:** 60 % of the memory without swap, 30 minutes, low priority. `--memory 8G`, `--minutes 90` change them.
 - **One at a time:** a worker runs one `fleet run`; the next one waits, and goes before the next case of a sweep.
-- **No windows:** a job has no display. Tests that open one use `xvfb-run`.
+- **No windows:** a job has no display. Tests that open one use `xvfb-run` (`fleet setup lab-a --set windows` installs it).
 - **Ctrl-C, `kill` or closing the terminal** ends the job on the worker too. **But not what the job put into a systemd unit of its own** (`systemd-run --scope`): tie that to the job with `-p BindsTo=<unit of the job>`. After `kill -9`, or if this computer goes off, it runs on there until its time limit. To go on without the terminal: `nohup`, or `fleet sweep ... --background`.
 - **"DID NOT FINISH"** means stopped, out of time, out of memory or cut off. It is never a pass; run it again.
 

@@ -244,7 +244,7 @@ def nightly(_options) -> int:
 
 def setup(options) -> int:
     host = find(options.host)
-    words = (["--bench"] if options.bench else []) + options.packages
+    words = (["--bench"] if options.bench else []) + [word for name in options.sets for word in ("--set", name)] + options.packages
     script, digest = SETUP.read_bytes(), hashlib.sha256(SETUP.read_bytes()).hexdigest()
     copied = remote(host, "mkdir -p ~/fleet && cat > ~/fleet/worker-setup.sh", input=script)
     if copied.returncode:
@@ -706,7 +706,9 @@ def main() -> int:
     listed.set_defaults(action=show_tools)
     one = actions.add_parser("setup")
     one.add_argument("host")
-    one.add_argument("--bench", action="store_true", help="also prepare it for boards and instruments")
+    one.add_argument("--bench", action="store_true", help="something is connected to it: access to serial ports and USB")
+    one.add_argument("--set", dest="sets", action="append", default=[], metavar="NAME",
+                     help="a set of packages named in worker-setup.sh: boards, windows")
     one.add_argument("packages", nargs="*", help="more packages from the distribution")
     one.set_defaults(action=setup)
     shared = argparse.ArgumentParser(add_help=False)

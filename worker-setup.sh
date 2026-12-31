@@ -1,28 +1,39 @@
 #!/usr/bin/env bash
 # Set up a spare Debian/Ubuntu computer as a fleet worker: always on, reachable, able to run tests.
 #
-#   bash worker-setup.sh [--bench] [package...]        show what would change (no root, changes nothing)
-#   sudo bash worker-setup.sh [--bench] [package...]   do it; safe to repeat
+#   bash worker-setup.sh [--bench] [--set NAME] [package...]        show what would change (no root, changes nothing)
+#   sudo bash worker-setup.sh [--bench] [--set NAME] [package...]   do it; safe to repeat
 #   sudo bash worker-setup.sh --undo                   remove the settings again (packages stay)
 #
 # As root it does only this:
 #   1. installs missing packages from the distribution's own archive (listed below);
 #   2. lets your services run without a login (loginctl enable-linger);
 #   3. stops the computer sleeping, also with the lid closed (two small files in /etc/systemd);
-#   4. with --bench: adds you to the groups for serial ports and USB instruments.
+#   4. with --bench, for a computer with something connected: adds you to the groups for serial ports and USB.
 # It does not touch sudo rules, SSH, the firewall, passwords or existing packages, and does not reboot.
 set -euo pipefail
 
-packages=(build-essential git python3-tk python3-venv rsync xvfb)
-bench_packages=(openocd stlink-tools usbutils)
+packages=(build-essential git python3-venv rsync)   # always: Git projects, Python and C
+bench_packages=(usbutils)                           # --bench: lsusb shows what is connected
+# --set NAME: examples from our lab. Replace them with what your jobs need.
+declare -A sets=(
+    [boards]="openocd stlink-tools"     # program and debug microcontroller boards, such as STM32, over USB
+    [windows]="python3-tk xvfb"         # test programs that open windows, on a display that nobody sees
+)
 bench_groups=(dialout plugdev)
 lid=/etc/systemd/logind.conf.d/50-fleet-worker.conf
 sleep=/etc/systemd/sleep.conf.d/50-fleet-worker.conf
 
 bench=no undo=no
-for argument in "$@"; do
+given="$*"
+while [ $# -gt 0 ]; do
+    argument="$1"; shift
     case "$argument" in
         --bench) bench=yes; packages+=("${bench_packages[@]}") ;;
+        --set)
+            name="${1:-}"
+            if [ -z "$name" ] || [ -z "${sets[$name]:-}" ]; then echo "--set needs one of: ${!sets[*]}" >&2; exit 2; fi
+            read -ra more <<< "${sets[$name]}"; packages+=("${more[@]}"); shift ;;
         --undo) undo=yes ;;
         [a-z0-9]*) packages+=("$argument") ;;
         *) echo "unknown option: $argument" >&2; exit 2 ;;
@@ -83,7 +94,7 @@ elif [ "$root" = no ]; then
     echo "$changes change(s) needed. Nothing was changed."
 else
     systemctl reload systemd-logind || echo "Reboot to make the lid setting active."
-    echo "$(date -Is) $user: worker-setup.sh $*, $changes change(s)" >> /var/log/fleet-worker-setup.log
+    echo "$(date -Is) $user: worker-setup.sh $given, $changes change(s)" >> /var/log/fleet-worker-setup.log
     echo "Done: $changes change(s), noted in /var/log/fleet-worker-setup.log."
 fi
 if [ -e /var/run/reboot-required ]; then echo "Note: this computer is waiting for a reboot (updates)."; fi

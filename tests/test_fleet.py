@@ -26,6 +26,23 @@ class Fleet(unittest.TestCase):
         self.assertIn("Nothing was changed", done.stdout)
         self.assertEqual(subprocess.run(["bash", script, "--oops"], capture_output=True).returncode, 2)
 
+    def test_setup_script_knows_its_sets(self) -> None:
+        with tempfile.TemporaryDirectory() as folder:  # A dpkg-query that finds nothing: every package is missing.
+            (Path(folder) / "dpkg-query").write_text("#!/bin/sh\nexit 1\n")
+            (Path(folder) / "dpkg-query").chmod(0o755)
+            environment = {**os.environ, "PATH": folder + ":" + os.environ["PATH"]}
+
+            def show(*words: str) -> subprocess.CompletedProcess:
+                return subprocess.run(["bash", ROOT / "worker-setup.sh", *words], env=environment, capture_output=True, text=True)
+
+            self.assertNotIn("openocd", show().stdout + show("--bench").stdout)
+            both = show("--set", "boards", "--set", "windows", "extra-x").stdout
+            for package in ("git", "openocd", "xvfb", "extra-x"):
+                self.assertIn(package, both)
+            for wrong in (["--set"], ["--set", "nonsense"]):
+                self.assertEqual(show(*wrong).returncode, 2)
+                self.assertIn("boards", show(*wrong).stderr)
+
     def test_unknown_or_missing_computers(self) -> None:
         with tempfile.TemporaryDirectory() as folder:
             hosts = Path(folder) / "hosts.toml"
