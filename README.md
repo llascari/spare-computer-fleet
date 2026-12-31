@@ -1,16 +1,16 @@
 # Put your spare computers to work
 
-Two old laptops in a cupboard can run your tests and your long calculations while you, or your coding agent, go on working. This repository explains how, and holds a small tool that does it: one Python file, no server, no cloud, no account.
+Two old laptops in a cupboard can run your tests and your long calculations while you, or your coding agent, go on working. Here is how: what went wrong for us and the rules that came out of it, a step-by-step setup with a check after each step, and rules for coding agents. A small tool comes along as a working example: one Python file, no server, no cloud, no account.
 
-It came out of a home electronics lab that runs field simulations and test suites this way every day. It is a working example, not a product. Use it, copy parts of it, or give it to your agent and have it build one that fits you better.
+**This is shared as it is.** I use it in my own lab and change it when I need to. I don't take feature requests, and I may not answer. Copy it, change it, or give it to your agent and have it build your own. If you make something better, you don't need my permission, and you don't need to send it back. Last used by me on Ubuntu, December 2026.
 
 | Read this | For |
 | --- | --- |
+| [What we learned](docs/lessons.md) | The mistakes that gave false results or took computers down, and the rule that came out of each. Useful with any tool |
 | [Build your own](docs/build-your-own.md) | From a spare computer to a first job with a known answer, step by step, with a check after each step |
-| [What we learned](docs/lessons.md) | The mistakes that gave false results or killed computers, and the rule that came out of each. Useful with any tool |
-| [Reference](docs/reference.md) | The `fleet` command: what it does, sweeps, nightly jobs, files |
 | [AGENTS.md](AGENTS.md) | For coding agents: what to do alone, and what only a person may do |
 | [The skill](skill/compute-fleet/SKILL.md) | To copy into your own projects, so that an agent uses the fleet correctly |
+| [Reference](docs/reference.md) | The tool, `fleet`: one job, sweeps, nightly jobs, files |
 
 ## The idea
 
@@ -36,6 +36,17 @@ One computer, the one you work at, sends jobs to the others over SSH. Nothing el
 | `worker` | Nobody sits at it | Jobs run whenever they like |
 | `bench` | Has instruments or boards attached | No other load while it measures |
 | `main` | Somebody works at it | No jobs without asking |
+
+## Doesn't this exist already?
+
+Yes, most of it. If one of these fits you, use it:
+
+- **You want results on pull requests, for a team:** GitHub Actions or GitLab with runners of your own. Know that such a runner executes what others push, inside your network.
+- **You have a real cluster or many users:** [Slurm](https://slurm.schedmd.com/).
+- **You only want one command on many computers:** [GNU parallel](https://www.gnu.org/software/parallel/) with `--sshlogin`, or [Ansible](https://docs.ansible.com/).
+- **Python functions rather than programs:** [Dask](https://docs.dask.org/) or [Ray](https://docs.ray.io/).
+
+What is meant to be useful here is the rest: the lessons, the setup with its checks, and the rules for agents. They hold with any of these tools too.
 
 ## What is worth sending away
 
@@ -71,13 +82,6 @@ fleet sweep first --vary n=10,100,1000 -- python3 examples/known_answer.py {n}
 - the tool never uses `sudo` and never asks for a password: it prints the command, and you run it;
 - it never accepts an unknown SSH key by itself;
 - it opens no port, and nothing on the workers waits for the internet.
-
-## When something else fits better
-
-- **You want results on pull requests, for a team:** GitHub Actions or GitLab with runners of your own. Know that such a runner executes what others push, inside your network.
-- **You have a real cluster or many users:** [Slurm](https://slurm.schedmd.com/).
-- **You only want one command on many computers:** [GNU parallel](https://www.gnu.org/software/parallel/) with `--sshlogin`, or [Ansible](https://docs.ansible.com/).
-- **Python functions rather than programs:** [Dask](https://docs.dask.org/) or [Ray](https://docs.ray.io/).
 
 ## Licence
 
