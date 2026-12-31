@@ -8,8 +8,10 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
+import time
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -124,6 +126,37 @@ class Fleet(unittest.TestCase):
             quoted = call(fleet, "sweep", "q", "--memory", "100M", "--vary", "n=5", "--", "echo '{n}' \"it's $FLEET_THREADS\"")
             self.assertIn("1 of 1 ok", quoted)
             self.assertEqual(next(Path(home, ".local/state/fleet/sweeps/q").glob("*/output.log")).read_text(), "5 it's 1\n")
+
+    def test_a_closed_terminal_stops_the_job_and_nohup_does_not(self) -> None:
+        for ignored in (False, True):
+            with self.subTest(nohup=ignored), tempfile.TemporaryDirectory() as home:
+                programs, project = Path(home, "bin"), Path(home, "project")
+                programs.mkdir()
+                project.mkdir()
+                Path(programs, "ssh").write_text(
+                    '#!/bin/sh\nwhile :; do case $1 in -o) shift 2;; -*) shift;; *) break;; esac; done\nshift; cd; exec sh -c "$*"\n')
+                Path(programs, "systemd-run").write_text('#!/bin/sh\nwhile [ "$1" != env ]; do shift; done\nexec "$@"\n')
+                Path(programs, "systemctl").write_text('#!/bin/sh\necho "$@" >> ~/systemctl.log\n')
+                for file in programs.iterdir():
+                    file.chmod(0o755)
+                Path(home, ".config/fleet").mkdir(parents=True)
+                Path(home, ".config/fleet/hosts.toml").write_text('[hosts.lab-a]\nssh = "a"\nroles = ["worker"]\n')
+                environment = {key: value for key, value in os.environ.items() if not key.startswith(("FLEET_", "GIT_"))}
+                environment |= {"HOME": home, "PATH": f"{programs}:{os.environ['PATH']}"}
+                for command in (["init", "-q"], ["-c", "user.name=x", "-c", "user.email=me@example.com", "commit", "-q", "--allow-empty", "-m", "x"]):
+                    subprocess.run(["git", *command], cwd=project, env=environment, check=True)
+                job = subprocess.Popen([ROOT / "fleet", "run", "--on", "lab-a", "--", "touch ~/started; sleep 4; echo end"], cwd=project, env=environment,
+                                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+                                       preexec_fn=lambda: signal.signal(signal.SIGHUP, signal.SIG_IGN if ignored else signal.SIG_DFL))
+                until = time.monotonic() + 30
+                while not Path(home, "started").exists() and time.monotonic() < until:
+                    time.sleep(0.05)
+                job.send_signal(signal.SIGHUP)
+                shown = job.communicate(timeout=60)[0]
+                self.assertEqual(job.returncode, 0 if ignored else 128 + signal.SIGHUP, shown)
+                self.assertEqual("passed" in shown, ignored, shown)
+                self.assertIn("stop fleet-project-", Path(home, "systemctl.log").read_text())
+                self.assertEqual(list(Path(home, "fleet/runs").iterdir()), [])
 
 
 if __name__ == "__main__":

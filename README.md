@@ -78,10 +78,14 @@ fleet sweep first --vary n=10,100,1000 -- python3 examples/known_answer.py {n}
 
 **Only for your own code, on your own network, on computers that are yours.** A job runs as your user on the worker and can read and delete what that user can. The limits protect the computer from accidents, not from hostile code. In return:
 
-- workers hold no keys and no logins to anything, so a lost one costs little;
+- workers need no keys and no logins to anything. Keep it that way, and a lost one costs little;
 - the tool never uses `sudo` and never asks for a password: it prints the command, and you run it;
 - it never accepts an unknown SSH key by itself;
 - it opens no port, and nothing on the workers waits for the internet.
+
+## Who made this
+
+Lance Lascari, [RFdude.com LLC](https://www.rfdude.com), with coding agents.
 
 ## Licence
 

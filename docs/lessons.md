@@ -28,7 +28,7 @@ Each rule here comes from something that went wrong. They hold for any tool.
 
 ## Keeping it safe
 
-- **Workers get work, and have nothing.** No GitHub login, no keys to other computers.
+- **Workers get work, and should have nothing else.** They need no GitHub login and no keys to other computers. Look what is on an old computer before it becomes a worker.
 - **Never accept a changed SSH key to make an error go away.** It is a reinstalled computer or somebody else's. Only its own screen can tell.
 - **An agent never gets the password.** It writes a script that shows its changes first; a person runs it.
 - **Real names stay out of shared text.** Host names and addresses describe your network. Use aliases everywhere; keep the real ones in one file outside Git.

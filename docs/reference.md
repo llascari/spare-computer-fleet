@@ -22,6 +22,7 @@ checkout. Changes that are not committed are not part of it; it says so.
 - **Limits:** 60 % of the memory without swap, 30 minutes, low priority. `--memory 8G`, `--minutes 90` change them.
 - **One at a time:** a worker runs one `fleet run`; the next one waits, and goes before the next case of a sweep.
 - **No windows:** a job has no display. Tests that open one use `xvfb-run`.
+- **Ctrl-C, `kill` or closing the terminal** ends the job on the worker too. **But not what the job put into a systemd unit of its own** (`systemd-run --scope`): tie that to the job with `-p BindsTo=<unit of the job>`. After `kill -9`, or if this computer goes off, it runs on there until its time limit. To go on without the terminal: `nohup`, or `fleet sweep ... --background`.
 - **"DID NOT FINISH"** means stopped, out of time, out of memory or cut off. It is never a pass; run it again.
 
 ## Parameter sweeps
@@ -104,7 +105,7 @@ reads the result at the start of a session and reports it.
 | `~/.config/fleet/hosts.toml` | The computers: alias, real name, roles. Private; [example](../hosts.example.toml) |
 | `~/.config/fleet/tools.toml`, `nightly.toml` | Your own programs, and the jobs of the night |
 | `~/.local/state/fleet/` | On your computer: logs, results of the night, `sweeps/<name>/` |
-| `~/fleet/` on a worker | `repos/` (commits that it got), `runs/` (checkouts, removed after each job), two lock files. May be deleted when nothing runs |
+| `~/fleet/` on a worker | `repos/` (commits that it got), `runs/` (checkouts, removed after each job), two lock files. May be deleted when nothing runs. **`repos/` is never cleaned up by itself:** it keeps one copy for each repository name, with every commit that was sent, so a script that makes repositories with new names fills it. Give them one fixed name |
 
 ## Decisions
 
