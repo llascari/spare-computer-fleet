@@ -1,7 +1,5 @@
 # Put your spare computers to work
 
-*Draft, not published yet. Licence: still to be chosen.*
-
 Two old laptops in a cupboard can run your tests and your long calculations while you, or your coding agent, go on working. This repository explains how, and holds a small tool that does it: one Python file, no server, no cloud, no account.
 
 It came out of a home electronics lab that runs field simulations and test suites this way every day. It is a working example, not a product. Use it, copy parts of it, or give it to your agent and have it build one that fits you better.
@@ -80,3 +78,7 @@ fleet sweep first --vary n=10,100,1000 -- python3 examples/known_answer.py {n}
 - **You have a real cluster or many users:** [Slurm](https://slurm.schedmd.com/).
 - **You only want one command on many computers:** [GNU parallel](https://www.gnu.org/software/parallel/) with `--sshlogin`, or [Ansible](https://docs.ansible.com/).
 - **Python functions rather than programs:** [Dask](https://docs.dask.org/) or [Ray](https://docs.ray.io/).
+
+## Licence
+
+[MIT](LICENSE): use it, change it, copy parts into anything.
