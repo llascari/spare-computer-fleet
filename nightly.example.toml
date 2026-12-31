@@ -1,0 +1,10 @@
+# Copy to ~/.config/fleet/nightly.toml on the one computer that starts the nightly jobs.
+# See docs/reference.md, "Every night".
+
+[jobs.my-project]
+folder = "~/git/my-project"      # where the command starts, inside a clone
+on = "lab-a"                     # a worker from hosts.toml
+command = "make test"
+# ref = "origin/main"            # what to test; the clone is fetched first, never changed
+# with = ["../other-repository"]  # its HEAD goes beside the project
+# minutes = 60

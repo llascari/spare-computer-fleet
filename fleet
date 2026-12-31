@@ -1,0 +1,745 @@
+#!/usr/bin/env python3
+"""Use spare Linux computers over SSH: see their state, prepare them, run a test job on them.
+
+    fleet status                         load, memory, disk, pending reboot of every computer
+    fleet setup lab-a [--bench] [pkg..]  copy worker-setup.sh there, show what it would change and the
+                                         sudo command for you to run. Never runs sudo itself.
+    fleet run -- make test               run a command on the committed state of this repository, on the
+                                         least busy worker; prints its output, returns its exit status
+    fleet run --on lab-a --ref v1.2 -- ./check.sh
+    fleet tools [octave ngspice ..]      which programs start on which computer, and their versions
+    fleet run --needs octave -- ./x.sh   only on a computer where these work
+    fleet sweep first --vary n=10,100,1000 -- python3 examples/known_answer.py {n}
+                                         every combination, spread over all workers; run it again to resume
+    fleet nightly                        run the jobs of ~/.config/fleet/nightly.toml and keep their results;
+                                         `fleet status` shows them, also when a job has stopped running
+
+The computers are listed in ~/.config/fleet/hosts.toml (see hosts.example.toml). Workers get the
+commit from this computer over SSH, so they need no GitHub login. See README.md and docs/ in this folder.
+"""
+import argparse
+from concurrent.futures import ThreadPoolExecutor
+import csv
+from datetime import datetime, timedelta
+from decimal import Decimal
+import fcntl
+import hashlib
+import itertools
+import json
+import os
+from pathlib import Path
+import re
+import shlex
+import signal
+import shutil
+import socket
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+
+HOSTS = Path(os.environ.get("FLEET_HOSTS", "~/.config/fleet/hosts.toml")).expanduser()
+NIGHTLY = HOSTS.with_name("nightly.toml")
+LOGS = Path("~/.local/state/fleet").expanduser()
+RESULTS = LOGS / "nightly.json"
+SWEEPS = LOGS / "sweeps"
+OVERDUE = timedelta(hours=36)
+TOOLS = Path(__file__).resolve().parent / "tools.toml"
+# Programs installed without root live here; neither SSH nor a user unit looks there by itself.
+OWN_PROGRAMS = 'PATH="$HOME/.local/bin:$PATH"; export PATH; '
+SETUP = Path(__file__).resolve().parent / "worker-setup.sh"
+# No password prompts, no X11 or agent for the other side, and never accept a new host key.
+SSH = ("ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=6", "-o", "StrictHostKeyChecking=yes",
+       "-o", "ServerAliveInterval=30", "-x", "-a")
+PROBE = r"""
+threads=$(nproc); load=$(cut -d' ' -f1 /proc/loadavg)
+free=$(awk '/MemAvailable/{print int($2/1048576)}' /proc/meminfo)
+total=$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)
+disk=$(df -BG --output=avail ~ | tail -1 | tr -dc 0-9)
+notes=
+[ -e /var/run/reboot-required ] && notes="$notes; reboot pending"
+sudo -kn true 2>/dev/null && notes="$notes; WARNING sudo needs no password"
+[ -e /var/lib/systemd/linger/$(id -un) ] || notes="$notes; no linger"
+command -v Xvfb >/dev/null || notes="$notes; no Xvfb"
+command -v rsync >/dev/null || notes="$notes; no rsync"
+command -v git >/dev/null || notes="$notes; no git"
+version=$(systemctl --version 2>/dev/null | awk 'NR==1{print int($2)}')
+[ "${version:-0}" -ge 254 ] || notes="$notes; CANNOT RUN JOBS: systemd ${version:-missing}, needs 254"
+echo "$threads|$load|$free|$total|$disk|${notes#; }"
+"""
+
+
+def hosts() -> dict[str, dict]:
+    if not HOSTS.is_file():
+        sys.exit(f"fleet: no {HOSTS}; copy {SETUP.parent / 'hosts.example.toml'} there and fill it in")
+    return tomllib.loads(HOSTS.read_text(encoding="utf-8"))["hosts"]
+
+
+def remote(host: dict, script: str, **options) -> subprocess.CompletedProcess:
+    here = host["ssh"] == socket.gethostname()  # Needs no SSH to look at itself.
+    return subprocess.run(["sh", "-c", script] if here else [*SSH, host["ssh"], script], **options)
+
+
+def probe(host: dict) -> list[str] | str:
+    """Threads, load, free and total GB, disk GB, notes; or why the computer cannot be used."""
+    try:
+        done = remote(host, PROBE, capture_output=True, text=True, timeout=25)
+    except subprocess.TimeoutExpired:
+        return "no answer"
+    if done.returncode == 0:
+        return done.stdout.strip().split("|")
+    if "IDENTIFICATION HAS CHANGED" in done.stderr:
+        return "SSH host key changed: check it at that computer before you accept it"
+    if "Host key verification failed" in done.stderr:
+        return "SSH host key not known yet: connect once by hand and compare the fingerprint"
+    lines = [line for line in done.stderr.splitlines() if "X11" not in line]
+    return lines[-1] if lines else f"ssh failed ({done.returncode})"
+
+
+def tool_list() -> dict[str, dict]:
+    known = tomllib.loads(TOOLS.read_text(encoding="utf-8"))["tools"]
+    private = HOSTS.with_name("tools.toml")
+    return known | (tomllib.loads(private.read_text(encoding="utf-8"))["tools"] if private.is_file() else {})
+
+
+def chosen_tools(names: list[str]) -> dict[str, dict]:
+    known = tool_list()
+    unknown = [name for name in names if name not in known]
+    if unknown:
+        sys.exit(f"fleet: unknown tool {', '.join(unknown)}; known: {', '.join(known)}. Add it to {HOSTS.with_name('tools.toml')}")
+    return {name: known[name] for name in names or known}
+
+
+def versions(host: dict, tools: dict[str, dict]) -> dict[str, str] | None:
+    """The version of each tool: "-" if it is not there, "BROKEN" if it does not start; None without an answer."""
+    script = OWN_PROGRAMS + "exec 2>/dev/null </dev/null\n"
+    for name, tool in tools.items():
+        # Each in its own shell and at the same time: one that hangs or fails must not hide the others.
+        test = f"set -o pipefail; {tool['version']}"
+        script += (f"(if command -v {shlex.quote(tool['program'])} >/dev/null; then "
+                   f"v=$(timeout 40 bash -c {shlex.quote(test)}) && [ -n \"$v\" ] || v=BROKEN; else v=-; fi; "
+                   f"printf '%s|%s\\n' {shlex.quote(name)} \"$(printf %s \"$v\" | head -1)\") &\n")
+    try:
+        done = remote(host, script + "wait", capture_output=True, text=True, timeout=60)
+    except subprocess.TimeoutExpired:
+        return None
+    found = dict(line.split("|", 1) for line in done.stdout.splitlines() if "|" in line)
+    return {name: found.get(name, "BROKEN") for name in tools} if done.returncode == 0 else None
+
+
+def versions_all(chosen: dict[str, dict], tools: dict[str, dict]) -> dict[str, dict[str, str] | None]:
+    with ThreadPoolExecutor(8) as pool:
+        return dict(zip(chosen, pool.map(lambda host: versions(host, tools), chosen.values())))
+
+
+def usable(found: dict[str, str] | None) -> bool:
+    return found is not None and not {"-", "BROKEN"} & set(found.values())
+
+
+def show_tools(options) -> int:
+    tools, known = chosen_tools(options.names), hosts()
+    found = versions_all(known, tools)
+    rows = [["tool", *known]]
+    rows += [[tool, *(found[name][tool] if found[name] else "no answer" for name in known)] for tool in tools]
+    widths = [max(len(row[column]) for row in rows) for column in range(len(rows[0]))]
+    for row in rows:
+        print("  ".join(text.ljust(width) for text, width in zip(row, widths)).rstrip())
+    return 0
+
+
+def probe_all(chosen: dict[str, dict]) -> dict[str, list[str] | str]:
+    with ThreadPoolExecutor(8) as pool:
+        return dict(zip(chosen, pool.map(probe, chosen.values())))
+
+
+def status(_options) -> int:
+    known = hosts()
+    print(f"{'name':10} {'roles':14} {'threads':>7} {'load':>6} {'free/total GB':>14} {'disk GB':>8}  notes")
+    for name, state in probe_all(known).items():
+        roles = ",".join(known[name].get("roles", []))
+        if isinstance(state, str):
+            print(f"{name:10} {roles:14} {'-':>7} {'-':>6} {'-':>14} {'-':>8}  {state}")
+        else:
+            threads, load, free, total, disk, notes = state
+            print(f"{name:10} {roles:14} {threads:>7} {load:>6} {free + '/' + total:>14} {disk:>8}  {notes}")
+    for line in nightly_lines(datetime.now()) + sweep_lines():
+        print(line)
+    return 0
+
+
+def nightly_jobs() -> dict[str, dict]:
+    return tomllib.loads(NIGHTLY.read_text(encoding="utf-8"))["jobs"] if NIGHTLY.is_file() else {}
+
+
+def nightly_results() -> dict[str, dict]:
+    return json.loads(RESULTS.read_text(encoding="utf-8")) if RESULTS.is_file() else {}
+
+
+def nightly_lines(now: datetime) -> list[str]:
+    """One line for each nightly job. A job that did not run is as loud as one that failed."""
+    lines, results = [], nightly_results()
+    for name in nightly_jobs():
+        last = results.get(name)
+        if last is None:
+            lines.append(f"nightly {name}: NEVER RAN")
+            continue
+        age = now - datetime.fromisoformat(last["finished"])
+        text = f"{last['outcome']} {last['finished'][:16].replace('T', ' ')}, commit {last['commit'] or 'unknown'}"
+        if last["outcome"] != "passed":
+            text += f", last passed {(last['last_passed'] or 'never')[:16].replace('T', ' ')}"
+        if age > OVERDUE:
+            text = f"NO RUN for {age.total_seconds() / 86400:.1f} days; before that: {text}"
+        lines.append(f"nightly {name}: {text}")
+        lines += [f"    {line}" for line in last["summary"]]
+        if last["outcome"] != "passed":
+            lines.append(f"    log {last['log'] or 'none'}")
+    return lines
+
+
+def nightly(_options) -> int:
+    jobs = nightly_jobs()
+    if not jobs:
+        sys.exit(f"fleet: no jobs in {NIGHTLY}; see docs/reference.md, \"Every night\"")
+    failed = False
+    for name, job in jobs.items():
+        folder = Path(job["folder"]).expanduser()
+        ref = job.get("ref", "origin/main")
+        words = [sys.executable, __file__, "run", "--on", job["on"], "--ref", ref, "--minutes", str(job.get("minutes", 60))]
+        for other in job.get("with", []):
+            words += ["--with", other]
+        # Only the remote branches are fetched; the working copy stays as it is.
+        fetched = subprocess.run(["git", "-C", folder, "fetch", "--quiet", "origin"], capture_output=True, text=True,
+                                 env=os.environ | {"GIT_SSH_COMMAND": shlex.join(SSH)})
+        if fetched.returncode:
+            output, code = f"fleet: git fetch failed: {fetched.stderr.strip()}\n", 1
+        else:
+            done = subprocess.run([*words, "--", job["command"]], cwd=folder, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, errors="replace")
+            output, code = done.stdout, done.returncode
+        print(output, end="", flush=True)
+        results = nightly_results()
+        finished = datetime.now().isoformat(timespec="seconds")
+        endings = re.findall(r"^fleet: (passed|FAILED|DID NOT FINISH).*; log (.*)$", output, re.MULTILINE)
+        ended = endings[-1] if endings else None
+        commit = subprocess.run(["git", "-C", folder, "rev-parse", "--short=9", ref], capture_output=True, text=True)
+        # Without its own closing line, a run did not take place, whatever its exit status.
+        outcome = "DID NOT RUN" if ended is None or (code and ended[0] == "passed") else ended[0]
+        lines = output.splitlines()
+        summary = [line[:160] for line in lines if line.startswith(("FAILED ", "ERROR "))][:8]
+        summary += [line[:160] for line in lines if re.search(r"\d+ passed", line)]
+        if outcome == "DID NOT RUN":
+            summary = [line[:160] for line in lines[-3:]]
+        results[name] = {
+            "outcome": outcome, "finished": finished, "commit": commit.stdout.strip(), "summary": summary,
+            "log": ended[1] if ended else "",
+            "last_passed": finished if outcome == "passed" else results.get(name, {}).get("last_passed"),
+        }
+        RESULTS.parent.mkdir(parents=True, exist_ok=True)
+        RESULTS.with_suffix(".new").write_text(json.dumps(results, indent=1) + "\n", encoding="utf-8")
+        RESULTS.with_suffix(".new").replace(RESULTS)
+        failed |= outcome != "passed"
+    return int(failed)
+
+
+def setup(options) -> int:
+    host = find(options.host)
+    words = (["--bench"] if options.bench else []) + options.packages
+    script, digest = SETUP.read_bytes(), hashlib.sha256(SETUP.read_bytes()).hexdigest()
+    copied = remote(host, "mkdir -p ~/fleet && cat > ~/fleet/worker-setup.sh", input=script)
+    if copied.returncode:
+        return copied.returncode
+    arguments = shlex.join(["fleet/worker-setup.sh", *words])
+    shown = remote(host, f"cd && bash {arguments}")
+    if shown.returncode:
+        return shown.returncode
+    print(f"\nRead it:      {SETUP}\n"
+          f"Check:        ssh {host['ssh']} sha256sum fleet/worker-setup.sh\n              {digest}\n"
+          f"Then run it:  ssh -t {host['ssh']} sudo bash {arguments}")
+    return 0
+
+
+def find(name: str) -> dict:
+    known = hosts()
+    if name not in known:
+        sys.exit(f"fleet: {name} is not in {HOSTS}: {', '.join(known)}")
+    return known[name]
+
+
+def choose(needs: list[str]) -> str:
+    workers = {name: host for name, host in hosts().items() if "worker" in host.get("roles", [])}
+    if needs:
+        found = versions_all(workers, chosen_tools(needs))
+        workers = {name: host for name, host in workers.items() if usable(found[name])}
+        if not workers:
+            sys.exit(f"fleet: no worker has {', '.join(needs)}; see `fleet tools`")
+    states = {name: state for name, state in probe_all(workers).items() if not isinstance(state, str)}
+    if not states:
+        sys.exit("fleet: no worker answers; see `fleet status`")
+    return min(states, key=lambda name: float(states[name][1]) / int(states[name][0]))
+
+
+def git(*arguments: str) -> str:
+    done = subprocess.run(["git", *arguments], capture_output=True, text=True)
+    if done.returncode:
+        sys.exit(f"fleet: git {arguments[0]}: {done.stderr.strip()}")
+    return done.stdout.strip()
+
+
+def sources(ref: str, beside: list[str]) -> tuple[list[tuple[str, Path, str]], Path]:
+    """What a job needs: (name, folder, commit) of this repository and those beside it; and where in it we are."""
+    top = Path(git("rev-parse", "--show-toplevel"))
+    commit = git("rev-parse", "--verify", f"{ref}^{{commit}}")
+    if ref == "HEAD" and git("status", "--porcelain", "--untracked-files=no"):
+        print("fleet: NOTE uncommitted changes are not part of this run", file=sys.stderr)
+    checkouts = [(top.name, top, commit)]
+    for other in beside:
+        place = Path(git("-C", other, "rev-parse", "--show-toplevel"))
+        checkouts.append((place.name, place, git("-C", other, "rev-parse", "HEAD")))
+    return checkouts, Path.cwd().resolve().relative_to(top.resolve())
+
+
+def send(host: dict, run_name: str, checkouts: list[tuple[str, Path, str]]) -> tuple[str, str]:
+    """Send the commits. Returns the commands, for that computer, that make the checkouts and remove them."""
+    tree = f"fleet/runs/{run_name}"  # Holds the project and, beside it, the other repositories.
+    environment = os.environ | {"GIT_SSH_COMMAND": shlex.join(SSH)}
+    make, tidy = "", ""
+    for repository, place, wanted in checkouts:
+        store = shlex.quote(f"fleet/repos/{repository}.git")
+        remote(host, f"mkdir -p {shlex.quote(tree)} fleet/repos && git init -q --bare {store}", check=True)
+        # The commit goes straight to the worker; the repository's own push hooks are for its real remote.
+        subprocess.run(["git", "-C", place, "-c", "core.hooksPath=/dev/null", "push", "-q", "--force",
+                        f"{host['ssh']}:fleet/repos/{repository}.git", f"{wanted}:refs/fleet/{run_name}"],
+                       env=environment, check=True)
+        make += f"git -C {store} worktree add -q --detach ~/{shlex.quote(f'{tree}/{repository}')} {wanted} && "
+        tidy += (f"git -C {store} worktree remove --force ~/{shlex.quote(f'{tree}/{repository}')}; "
+                 f"git -C {store} update-ref -d refs/fleet/{run_name}; ")
+    return make, tidy + f"rmdir {shlex.quote(tree)}"
+
+
+def unit(name: str, memory: str, minutes: int, threads: int, script: str) -> str:
+    """A user unit: memory cap without swap, low priority, a time limit, and nothing left behind."""
+    # systemd must not expand ${...} before the shell does. Without a display, a test cannot open windows on that computer's desktop.
+    return shlex.join([
+        "systemd-run", "--user", "--quiet", "--pipe", "--wait", "--collect", "--same-dir",
+        "--expand-environment=no", f"--unit={name}",
+        "-p", f"MemoryMax={memory}", "-p", "MemorySwapMax=0", "-p", "OOMPolicy=continue", "-p", "CPUWeight=20",
+        "-p", "IOWeight=20", "-p", "Nice=10", "-p", f"RuntimeMaxSec={minutes * 60}",
+        "env", "-u", "DISPLAY", "-u", "WAYLAND_DISPLAY", f"OPENBLAS_NUM_THREADS={threads}", "PYTHONUNBUFFERED=1",
+        "bash", "-c", OWN_PROGRAMS + script])
+
+
+def run(options) -> int:
+    command = options.command[1:] if options.command[:1] == ["--"] else options.command
+    if not command:
+        sys.exit("fleet: nothing to run; give a command after --")
+    checkouts, folder = sources(options.ref, options.beside)
+    project, _, commit = checkouts[0]
+    needs = split_names(options.needs)
+    name = options.on or choose(needs)
+    host = find(name)
+    if options.on and needs and not usable(found := versions(host, chosen_tools(needs))):
+        sys.exit(f"fleet: {name} cannot run this: {found or 'no answer'}")
+    run_name = f"{project}-{commit[:9]}-{time.strftime('%Y%m%dT%H%M%S')}"
+    try:
+        make, tidy = send(host, run_name, checkouts)
+    except subprocess.CalledProcessError as error:
+        return error.returncode
+    text = command[0] if len(command) == 1 else shlex.join(command)
+    # systemd reports a stopped job as a success, so only this line, printed by the job itself, counts.
+    finished = f"fleet-job {run_name} exit status "
+    wrapped = f"( {text}\n); status=$?; echo; echo '{finished}'$status; exit $status"
+    job_unit = unit(f"fleet-{run_name}", options.memory, options.minutes, 1, wrapped)
+    # One job at a time on each worker; the next one waits. Whoever holds "turn" is next, before more jobs of a sweep.
+    place = shlex.quote(str(Path("fleet/runs", run_name, project, folder)))
+    wait = f"flock -w {options.minutes * 60}"
+    work = f"cd && {make}cd ~/{place} && {wait} ~/fleet/turn {wait} ~/fleet/lock {job_unit}"
+    LOGS.mkdir(parents=True, exist_ok=True)
+    log = LOGS / f"{run_name}-{name}.log"
+    print(f"fleet: {project} {commit[:9]} on {name}: {text}", flush=True)
+    started, result = time.monotonic(), None
+    try:
+        with log.open("wb", buffering=0) as output:
+            job = subprocess.Popen([*SSH, host["ssh"], work], stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            for line in job.stdout:
+                if line.startswith(finished.encode()):
+                    result = int(line[len(finished):])
+                    continue
+                output.write(line)
+                sys.stdout.buffer.write(line)
+                sys.stdout.flush()
+            job.wait()
+    finally:
+        stop = f"systemctl --user stop {shlex.quote('fleet-' + run_name)} 2>/dev/null; "
+        remote(host, stop + ("true" if options.keep else tidy), stderr=subprocess.DEVNULL)
+    if result is None:
+        outcome, result = "DID NOT FINISH (stopped, out of time or memory, or connection lost)", 1
+    else:
+        outcome = f"FAILED (exit status {result})" if result else "passed"
+    print(f"fleet: {outcome} on {name} in {time.monotonic() - started:.0f} s; log {log}")
+    return result
+
+
+def split_names(texts: list[str]) -> list[str]:
+    return [name for text in texts for name in text.split(",") if name]
+
+
+def values(text: str) -> list[str]:
+    """"10,12,15" or "10:15:0.5" (start:stop:step, stop included); decimal, so 0.1 steps stay exact."""
+    if text.count(":") != 2:
+        return text.split(",")
+    start, stop, step = map(Decimal, text.split(":"))
+    if step == 0 or (stop - start) / step < 0:
+        sys.exit(f"fleet: {text} never reaches its end")
+    return [f"{(start + step * k).normalize():f}" for k in range(int((stop - start) / step) + 1)]
+
+
+def sweep_jobs(options) -> list[dict[str, str]]:
+    command = options.command
+    if options.jobs:
+        if command or options.vary:
+            sys.exit("fleet: give either --jobs, or --vary and a command")
+        lines = [line.strip() for line in Path(options.jobs).read_text(encoding="utf-8").splitlines()]
+        jobs = [{"command": line} for line in lines if line and not line.startswith("#")]
+    else:
+        if not command or not options.vary:
+            sys.exit("fleet: give --vary NAME=VALUES and a command with {NAME}, or --jobs FILE with one command on each line")
+        # One string is a shell command, as it is. Several words get quoted, except {NAME}: its value is quoted below.
+        text = command[0] if len(command) == 1 else re.sub(r"'(\{\w+\})'", r"\1", shlex.join(command))
+        names, lists = zip(*((name, values(rest)) for name, _, rest in (one.partition("=") for one in options.vary)))
+        unused = [name for name in names if f"{{{name}}}" not in text]
+        if unused:
+            sys.exit(f"fleet: the command does not use {', '.join(unused)}")
+        jobs = []
+        for combination in itertools.product(*lists):
+            line = text
+            for name, value in zip(names, combination):
+                line = line.replace(f"{{{name}}}", shlex.quote(value))
+            jobs.append(dict(zip(names, combination)) | {"command": line})
+    unique = {hashlib.sha256(job["command"].encode()).hexdigest()[:10]: job for job in jobs}
+    if not unique:
+        sys.exit("fleet: no jobs")
+    return [{"job": key} | job for key, job in unique.items()]
+
+
+def gigabytes(text: str) -> float:
+    match = re.fullmatch(r"([0-9.]+)([GM])", text)
+    if not match:
+        sys.exit(f"fleet: memory {text}: write it like 4G or 500M")
+    return float(match[1]) / (1 if match[2] == "G" else 1024)
+
+
+class Sweep:
+    """Gives each free place on each worker the next job, until all have a result."""
+
+    def __init__(self, options, jobs: list[dict[str, str]], workers: dict[str, dict], checkouts, folder: Path):
+        self.options, self.jobs, self.workers, self.checkouts = options, jobs, workers, checkouts
+        self.place = Path(checkouts[0][0], folder)
+        self.out = Path(options.out).expanduser() if options.out else SWEEPS / options.name
+        self.unit = f"fleet-sweep-{options.name}"
+        self.change = threading.Condition()
+        self.stopping = threading.Event()
+        self.reason = ""
+        self.lost: dict[str, int] = {}
+        self.started = time.time()
+        self.fresh = {"ok": 0, "bad": 0}
+        self.results = {job["job"]: result for job in jobs if (result := self.kept(job["job"]))}
+        self.waiting = [job for job in jobs if job["job"] not in self.results]
+        self.running = 0
+
+    def kept(self, key: str) -> dict | None:
+        """An earlier result. A job that did not end by itself always runs again; a failed one if asked."""
+        file = self.out / key / "result.json"
+        result = json.loads(file.read_text(encoding="utf-8")) if file.is_file() else None
+        again = result and (result["status"] == "lost" or (self.options.again and result["status"] != "ok"))
+        return None if again else result
+
+    def write(self) -> None:
+        """index.csv, one line for each job; state.json for `fleet status`."""
+        rows = [{**job, **{key: self.results.get(job["job"], {}).get(key, "") for key in ("status", "computer", "seconds")}}
+                for job in self.jobs]
+        with (self.out / "index.new").open("w", newline="", encoding="utf-8") as file:
+            table = csv.DictWriter(file, ["job", "status", "computer", "seconds",
+                                          *(key for key in self.jobs[0] if key not in ("job", "command")), "command"])
+            table.writeheader()
+            table.writerows(rows)
+        (self.out / "index.new").replace(self.out / "index.csv")
+        good = sum(result["status"] == "ok" for result in self.results.values())
+        state = {"jobs": len(self.jobs), "ok": good, "failed": len(self.results) - good, "running": self.running,
+                 "started": self.started, "new": self.fresh["ok"] + self.fresh["bad"], "reason": self.reason,
+                 "out": str(self.out), "pid": os.getpid(), "updated": time.time()}
+        (self.out / "state.new").write_text(json.dumps(state) + "\n", encoding="utf-8")
+        (self.out / "state.new").replace(self.out / "state.json")
+
+    def take(self) -> dict | None:
+        """The next job, or None when nothing is left to do. Waits while a running job could still come back."""
+        with self.change:
+            while not self.stopping.is_set():
+                if self.waiting:
+                    self.running += 1
+                    self.write()
+                    return self.waiting.pop(0)
+                if not self.running:
+                    return None
+                self.change.wait(5)
+        return None
+
+    def finish(self, name: str, job: dict, status: str, seconds: float) -> None:
+        key = job["job"]
+        with self.change:
+            self.running -= 1
+            self.change.notify_all()
+            if self.stopping.is_set() and status == "lost":
+                return
+            if status == "lost":
+                self.lost[key] = self.lost.get(key, 0) + 1
+                if self.lost[key] < 3:
+                    self.waiting.append(job)
+                    print(f"fleet: {key} lost on {name}; it will run again", flush=True)
+                    return
+            result = {"status": status, "computer": name, "seconds": round(seconds, 1), "command": job["command"]}
+            (self.out / key).mkdir(exist_ok=True)
+            (self.out / key / "result.json").write_text(json.dumps(result) + "\n", encoding="utf-8")
+            self.results[key] = result
+            self.fresh["ok" if status == "ok" else "bad"] += 1
+            self.write()
+            print(f"fleet: {len(self.results)}/{len(self.jobs)} {status} on {name} in {seconds:.0f} s: {job['command'][:100]}", flush=True)
+            if status != "ok":
+                print(f"       log {self.out / key / 'output.log'}", flush=True)
+            if self.fresh["ok"] == 0 and self.fresh["bad"] >= 5:
+                self.stop("the first 5 jobs all failed")
+
+    def stop(self, reason: str) -> None:
+        self.reason = self.reason or reason
+        self.stopping.set()
+
+    def one(self, name: str, host: dict, tree: str, job: dict) -> str:
+        key, options = job["job"], self.options
+        out = f"$HOME/{tree}/out/{key}"
+        threads = " ".join(f"{word}_NUM_THREADS={options.threads}" for word in ("OMP", "MKL", "NUMBA"))
+        # The exit status comes from the job's own last line: systemd reports a stopped job as a success.
+        script = (f"export FLEET_OUT={out} FLEET_THREADS={options.threads} {threads}\n"
+                  f"timeout -k 20 {options.minutes * 60} bash -c {shlex.quote(job['command'])} >\"$FLEET_OUT/output.log\" 2>&1 </dev/null\n"
+                  "status=$?; group=/sys/fs/cgroup$(cut -d: -f3- /proc/self/cgroup)\n"
+                  "killed=$(awk '/^oom_kill /{print $2}' \"$group/memory.events\" 2>/dev/null)\n"
+                  "echo \"fleet-job $status ${killed:-0}\"")
+        job_unit = unit(f"{self.unit}-{key}", options.memory, options.minutes + 2, options.threads, script)
+        # Let a waiting `fleet run` (the nightly tests) go first, then share the computer with this sweep's other jobs.
+        work = (f"mkdir -p {out} && rm -rf {out}/* && cd {shlex.quote(tree)}/{shlex.quote(str(self.place))} && "
+                f"flock ~/fleet/turn true && flock -s ~/fleet/lock {job_unit}")
+        done = remote(host, work, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True)
+        ended = re.search(r"^fleet-job (\d+) (\d+)$", done.stdout, re.MULTILINE)
+        if not ended:
+            return "lost"
+        # Results first go beside their place, so an interrupted copy is never taken for a result.
+        new, final = self.out / f"{key}.new", self.out / key
+        copied = subprocess.run(["rsync", "-a", "--delete", "-e", shlex.join(SSH), f"{host['ssh']}:{tree}/out/{key}/", f"{new}/"],
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if copied.returncode:
+            return "lost"
+        shutil.rmtree(final, ignore_errors=True)
+        new.rename(final)
+        remote(host, f"rm -rf {out}", stderr=subprocess.DEVNULL)
+        status, killed = map(int, ended.groups())
+        if killed:
+            return "memory"
+        return {0: "ok", 124: "timeout", 137: "timeout"}.get(status, "failed")
+
+    def slot(self, name: str, host: dict, tree: str, number: int) -> None:
+        self.stopping.wait(0.3 * number)  # sshd refuses many connections that arrive at the same moment.
+        while job := self.take():
+            started = time.monotonic()
+            status = "lost"
+            try:
+                status = self.one(name, host, tree, job)
+            finally:
+                self.finish(name, job, status, time.monotonic() - started)
+            while status == "lost" and not self.stopping.wait(20) and isinstance(probe(host), str):
+                with self.change:  # The computer is away. The others go on; it joins again when it is back.
+                    if not self.waiting and not self.running:
+                        return
+
+    def places(self, state: list[str]) -> int:
+        """How many jobs fit: by threads, and by memory with a fifth kept free."""
+        return int(min(int(state[0]) // self.options.threads, 0.8 * int(state[3]) // gigabytes(self.options.memory)))
+
+    def go(self) -> int:
+        self.out.mkdir(parents=True, exist_ok=True)
+        lock = (self.out / "lock").open("w")
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(f"fleet: the sweep {self.options.name} is already running")
+        # Results of two versions of the program must not end up in one table.
+        identity = [f"{name} {commit}" for name, _, commit in self.checkouts] + self.options.versions
+        file = self.out / "sources.json"
+        if file.is_file() and json.loads(file.read_text(encoding="utf-8")) != identity:
+            sys.exit(f"fleet: {self.out} has results of other commits or tool versions ({file}). Use another name for this sweep.")
+        file.write_text(json.dumps(identity, indent=1) + "\n", encoding="utf-8")
+        run_name = f"sweep-{self.options.name}"
+        tree = f"fleet/runs/{run_name}"
+        places, tidy = {}, {}
+        for name, state in probe_all(self.workers).items():
+            if isinstance(state, str) or not self.places(state):
+                print(f"fleet: {name} left out: {state if isinstance(state, str) else 'too small for one job'}", flush=True)
+                continue
+            host = self.workers[name]
+            # What an interrupted sweep of this name left there.
+            remote(host, f"systemctl --user stop '{self.unit}-*' 2>/dev/null; rm -rf {tree}; "
+                         "for r in fleet/repos/*.git; do git -C $r worktree prune; done", stderr=subprocess.DEVNULL)
+            try:
+                make, tidy[name] = send(host, run_name, self.checkouts)
+                remote(host, f"cd && {make}mkdir -p {tree}/out", check=True)
+                places[name] = self.places(state)
+            except subprocess.CalledProcessError as error:
+                print(f"fleet: {name} left out: {error}", flush=True)
+        print(f"fleet: sweep {self.options.name}: {len(self.waiting)} of {len(self.jobs)} jobs to do on "
+              + ", ".join(f"{name} ({count} at a time)" for name, count in places.items()), flush=True)
+        print(f"fleet: results {self.out}", flush=True)
+        self.write()
+        threads = [threading.Thread(target=self.slot, args=(name, self.workers[name], tree, number))
+                   for name, count in places.items() for number in range(count)]
+        try:
+            for thread in threads:
+                thread.start()
+            for thread in threads:
+                while thread.is_alive():
+                    thread.join(1)
+                    if self.stopping.is_set():
+                        break
+        except (KeyboardInterrupt, SystemExit):
+            self.stop("stopped")
+        finally:
+            for name in tidy:  # Also ends the jobs that still run after a stop.
+                remote(self.workers[name], f"systemctl --user stop '{self.unit}-*' 2>/dev/null; rm -rf {tree}/out; {tidy[name]}",
+                       stderr=subprocess.DEVNULL)
+            for thread in threads:
+                if thread.ident:
+                    thread.join()
+            self.write()
+        good = sum(result["status"] == "ok" for result in self.results.values())
+        missing = len(self.jobs) - len(self.results)
+        verdict = "all done" if good == len(self.jobs) else f"NOT COMPLETE: {len(self.results) - good} failed, {missing} not run"
+        print(f"fleet: sweep {self.options.name}: {good} of {len(self.jobs)} ok, {verdict}"
+              + (f" ({self.reason})" if self.reason else "") + f"; {self.out / 'index.csv'}", flush=True)
+        return int(good != len(self.jobs))
+
+
+def sweep(options) -> int:
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", options.name):
+        sys.exit("fleet: a sweep's name may have letters, digits, and _ . - only")
+    jobs, needs, known = sweep_jobs(options), split_names(options.needs), hosts()
+    chosen = split_names(options.on) or [name for name, host in known.items() if "worker" in host.get("roles", [])]
+    workers = {name: find(name) for name in chosen}
+    options.versions = []
+    if needs:
+        found = versions_all(workers, chosen_tools(needs))
+        for name in [name for name in workers if not usable(found[name])]:
+            print(f"fleet: {name} left out: {found[name] or 'no answer'}", flush=True)
+            del workers[name]
+        kinds: dict[tuple, list[str]] = {}
+        for name in workers:
+            kinds.setdefault(tuple(f"{tool} {version}" for tool, version in found[name].items()), []).append(name)
+        if len(kinds) > 1 and not options.mixed:
+            text = "; ".join(f"{', '.join(names)}: {', '.join(kind)}" for kind, names in kinds.items())
+            sys.exit(f"fleet: different versions, so the results may not compare. {text}. Choose with --on, or accept with --mixed.")
+        options.versions = sorted(" ".join(kind) for kind in kinds)
+    if not workers:
+        sys.exit(f"fleet: no computer for this; needs {', '.join(needs) or 'a worker'}; see `fleet tools`")
+    checkouts, folder = sources(options.ref, options.beside)
+    work = Sweep(options, jobs, workers, checkouts, folder)
+    if options.background:
+        words = sys.argv[1:]
+        words.remove("--background")
+        log = work.out / "sweep.log"
+        work.out.mkdir(parents=True, exist_ok=True)
+        code = subprocess.run(["systemd-run", "--user", "--quiet", "--collect", f"--unit=fleet-sweep-{options.name}", "--same-dir",
+                               "-p", f"StandardOutput=append:{log}", "-p", f"StandardError=append:{log}", "-p", "Nice=10",
+                               f"--setenv=PATH={os.environ['PATH']}", "--expand-environment=no", sys.executable, __file__, *words]).returncode
+        if code == 0:
+            print(f"fleet: {len(work.waiting)} of {len(jobs)} jobs in the background. Progress: fleet status, or {log}\n"
+                  f"fleet: stop it with: systemctl --user stop fleet-sweep-{options.name}")
+        return code
+    return work.go()
+
+
+def sweep_lines() -> list[str]:
+    """One line for each sweep of the last week, and any that stopped before its end."""
+    lines = []
+    for file in sorted(SWEEPS.glob("*/state.json")):
+        state = json.loads(file.read_text(encoding="utf-8"))
+        left = state["jobs"] - state["ok"] - state["failed"]
+        with (file.parent / "lock").open() as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                alive = False
+            except BlockingIOError:
+                alive = True
+        if not alive and time.time() - state["updated"] > 7 * 86400:
+            continue
+        text = f"sweep {file.parent.name}: {state['ok']} of {state['jobs']} ok, {state['failed']} failed"
+        if alive:
+            text += f", {state['running']} running"
+            if state["new"]:
+                seconds = (time.time() - state["started"]) / state["new"] * left
+                text += f", about {seconds / 60:.0f} min left"
+        elif left:
+            text += f", STOPPED with {left} not run" + (f" ({state['reason']})" if state["reason"] else "") + "; run it again to resume"
+        lines.append(f"{text}; {state['out']}/index.csv")
+    return lines
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    actions = parser.add_subparsers(required=True, metavar="status | tools | setup | run | sweep | nightly")
+    actions.add_parser("status").set_defaults(action=status)
+    actions.add_parser("nightly").set_defaults(action=nightly)
+    listed = actions.add_parser("tools")
+    listed.add_argument("names", nargs="*", help="only these (default all of tools.toml)")
+    listed.set_defaults(action=show_tools)
+    one = actions.add_parser("setup")
+    one.add_argument("host")
+    one.add_argument("--bench", action="store_true", help="also prepare it for boards and instruments")
+    one.add_argument("packages", nargs="*", help="more packages from the distribution")
+    one.set_defaults(action=setup)
+    shared = argparse.ArgumentParser(add_help=False)
+    shared.add_argument("--needs", action="append", default=[], metavar="TOOLS",
+                        help="only computers where these programs work, for example octave,ngspice")
+    shared.add_argument("--ref", default="HEAD", help="commit to run (default HEAD)")
+    shared.add_argument("--with", dest="beside", action="append", default=[], metavar="FOLDER",
+                        help="also put this repository's HEAD beside the project; repeatable")
+    job = actions.add_parser("run", parents=[shared])
+    job.add_argument("--on", metavar="NAME", help="this computer instead of the least busy worker")
+    job.add_argument("--memory", default="60%", help="memory cap (default 60%% of the computer)")
+    job.add_argument("--minutes", type=int, default=30, help="time limit (default 30)")
+    job.add_argument("--keep", action="store_true", help="keep the checkout on the worker")
+    job.add_argument("command", nargs=argparse.REMAINDER)
+    job.set_defaults(action=run)
+    many = actions.add_parser("sweep", parents=[shared])
+    many.add_argument("name", help="names the results; the same name again resumes")
+    many.add_argument("--vary", action="append", default=[], metavar="NAME=VALUES",
+                      help="10,12,15 or 10:15:0.5; repeat it for every combination")
+    many.add_argument("--jobs", metavar="FILE", help="instead of --vary: one shell command on each line")
+    many.add_argument("--on", action="append", default=[], metavar="NAMES", help="these computers instead of all workers")
+    many.add_argument("--threads", type=int, default=1, help="threads of one job (default 1)")
+    many.add_argument("--memory", default="4G", help="memory cap of one job (default 4G)")
+    many.add_argument("--minutes", type=int, default=60, help="time limit of one job (default 60)")
+    many.add_argument("--again", action="store_true", help="run failed jobs again too")
+    many.add_argument("--mixed", action="store_true", help="accept different versions of the needed programs")
+    many.add_argument("--background", action="store_true", help="go on without this terminal")
+    many.add_argument("--out", metavar="FOLDER", help=f"results (default {SWEEPS}/NAME)")
+    many.set_defaults(action=sweep)
+    # The name comes before the options here, and argparse would take those for the command. So "--" divides them.
+    words = sys.argv[1:]
+    command = []
+    if words[:1] == ["sweep"] and "--" in words:
+        words, command = words[:words.index("--")], words[words.index("--") + 1:]
+    options = parser.parse_args(words)
+    if words[:1] == ["sweep"]:
+        options.command = command
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))  # Still stop the job and tidy up.
+    return options.action(options)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

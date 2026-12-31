@@ -1,0 +1,7 @@
+[Unit]
+Description=Nightly tests on the fleet
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/fleet nightly
+TimeoutStartSec=4h

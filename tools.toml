@@ -1,0 +1,25 @@
+# Programs that `fleet tools` looks for. Add your own, or private ones, in ~/.config/fleet/tools.toml.
+# program: the command that must exist. ~/.local/bin counts, also where a login shell does not have it.
+# version: a bash command that STARTS the program and prints one line. No output, or an exit status other
+#          than 0, shows as BROKEN: after a system upgrade a program can be there and not start.
+# Only looking whether the file exists is not enough. For a program with a licence, look without starting it.
+
+[tools.python]
+program = "python3"
+version = "python3 -c 'import platform; print(platform.python_version())'"
+
+[tools.gcc]
+program = "gcc"
+version = "gcc -dumpfullversion"
+
+[tools.octave]
+program = "octave-cli"
+version = "octave-cli --version | grep -oP -m1 'version \\K\\S+'"
+
+[tools.ngspice]
+program = "ngspice"
+version = "ngspice --version | grep -oP -m1 'ngspice-\\K[0-9.]+'"
+
+[tools.kicad]
+program = "kicad-cli"
+version = "kicad-cli version | grep -oP -m1 '^[0-9.]+'"

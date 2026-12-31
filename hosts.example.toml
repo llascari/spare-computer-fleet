@@ -1,0 +1,11 @@
+# Copy to ~/.config/fleet/hosts.toml and fill in. Never commit the filled-in file.
+# The name in [hosts.NAME] is the public alias: use it in documents and commits.
+
+[hosts.lab-a]
+ssh = "real-host-name"        # what `ssh` needs; private
+roles = ["worker"]            # worker: runs jobs. bench: has hardware attached. main: someone works on it.
+note = "20 threads, 61 GB, laptop"
+
+[hosts.lab-b]
+ssh = "another-host"
+roles = ["main", "bench"]
