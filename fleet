@@ -306,7 +306,8 @@ def send(host: dict, run_name: str, checkouts: list[tuple[str, Path, str]]) -> t
     make, tidy = "", ""
     for repository, place, wanted in checkouts:
         store = shlex.quote(f"fleet/repos/{repository}.git")
-        remote(host, f"mkdir -p {shlex.quote(tree)} fleet/repos && git init -q --bare {store}", check=True)
+        # Two `git init` of one store at the same time fail: several jobs of a project may start together.
+        remote(host, f"mkdir -p {shlex.quote(tree)} fleet/repos && flock fleet/repos git init -q --bare {store}", check=True)
         # The commit goes straight to the worker; the repository's own push hooks are for its real remote.
         subprocess.run(["git", "-C", place, "-c", "core.hooksPath=/dev/null", "push", "-q", "--force",
                         f"{host['ssh']}:fleet/repos/{repository}.git", f"{wanted}:refs/fleet/{run_name}"],
@@ -340,7 +341,8 @@ def run(options) -> int:
     host = find(name)
     if options.on and needs and not usable(found := versions(host, chosen_tools(needs))):
         sys.exit(f"fleet: {name} cannot run this: {found or 'no answer'}")
-    run_name = f"{project}-{commit[:9]}-{time.strftime('%Y%m%dT%H%M%S')}"
+    # The process number keeps two that start in the same second apart.
+    run_name = f"{project}-{commit[:9]}-{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}"
     try:
         make, tidy = send(host, run_name, checkouts)
     except subprocess.CalledProcessError as error:
